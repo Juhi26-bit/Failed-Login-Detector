@@ -5,13 +5,14 @@ from detector import detect_suspicious_ips
 
 
 # Helper function to create test login events
-def make_event(source_ip, timestamp):
+def make_event(source_ip, timestamp, status="failed"):
     return {
         "source_ip": source_ip,
         "username": "test_user",
         "timestamp": datetime.strptime(
             timestamp, "%Y-%m-%d %H:%M:%S"
         ),
+        "status": status,
     }
 
 
@@ -55,6 +56,7 @@ class DetectionTests(unittest.TestCase):
                 "source_ip": "192.0.2.10",
                 "username": "test_user",
                 "timestamp": start + timedelta(minutes=10 * i),
+                "status": "failed",
             }
             for i in range(5)
         ]
@@ -62,6 +64,31 @@ class DetectionTests(unittest.TestCase):
         alerts = detect_suspicious_ips(events)
 
         self.assertEqual(len(alerts), 0)
+
+    # TEST 4: successful login after failures should be detected
+
+    def test_success_after_failures_generates_high_alert(self):
+        events = [
+            make_event(
+                "203.0.113.25",
+                f"2026-10-21 09:0{i}:00",
+            )
+            for i in range(5)
+        ]
+
+        events.append(
+            make_event(
+                "203.0.113.25",
+                "2026-10-21 09:05:00",
+                status="success",
+            )
+        )
+
+        alerts = detect_suspicious_ips(events)
+
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["severity"], "HIGH")
+        self.assertTrue(alerts[0]["success_after_failures"])
 
 
 if __name__ == "__main__":

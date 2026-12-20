@@ -20,9 +20,11 @@ REQUIRED_COLUMNS = {
 }
 
 
-def load_failed_logins(file_path):
-    """Read the CSV file and return valid failed-login events."""
-    failed_events = []
+
+def load_authentication_events(file_path):
+    """Read the CSV and return all valid authentication events."""
+
+    authentication_events = []
     skipped_rows = 0
 
     with file_path.open("r", newline="", encoding="utf-8-sig") as file:
@@ -42,6 +44,7 @@ def load_failed_logins(file_path):
                     row["timestamp"].strip(),
                     "%Y-%m-%d %H:%M:%S",
                 )
+
                 username = row["username"].strip()
                 source_ip = row["source_ip"].strip()
                 status = row["status"].strip().lower()
@@ -56,58 +59,99 @@ def load_failed_logins(file_path):
                 skipped_rows += 1
                 continue
 
-            if status == "failed":
-                failed_events.append({
-                    "timestamp": timestamp,
-                    "username": username,
-                    "source_ip": source_ip,
-                })
+            authentication_events.append({
+                "timestamp": timestamp,
+                "username": username,
+                "source_ip": source_ip,
+                "status": status,
+            })
 
-    return failed_events, skipped_rows
+    return authentication_events, skipped_rows
+
 
 
 def detect_suspicious_ips(events):
-    """Find the first window of repeated failures for each IP."""
-    events_by_ip = defaultdict(list)
+    """Detect repeated failures and subsequent successful logins."""
 
+    events_by_account = defaultdict(list)
+
+    # Group events by IP address and username.
     for event in events:
-        events_by_ip[event["source_ip"]].append(event)
+        key = (event["source_ip"], event["username"])
+        events_by_account[key].append(event)
 
     alerts = []
     window = timedelta(minutes=WINDOW_MINUTES)
 
-    for source_ip, ip_events in events_by_ip.items():
-        # Sort by time in case the CSV is not chronological.
-        ip_events.sort(key=lambda event: event["timestamp"])
+    for (source_ip, username), account_events in events_by_account.items():
 
-        # Try every event as the beginning of a time window.
-        for start in range(len(ip_events)):
-            window_start = ip_events[start]["timestamp"]
+        # Sort all events chronologically.
+        account_events.sort(key=lambda event: event["timestamp"])
+
+        # Keep only failed login events for threshold detection.
+        failed_events = [
+            event for event in account_events
+            if event["status"] == "failed"
+        ]
+
+        # Check each failed event as a possible window start.
+        for start in range(len(failed_events)):
+
+            window_start = failed_events[start]["timestamp"]
             window_end = window_start + window
 
             matching_events = [
                 event
-                for event in ip_events[start:]
+                for event in failed_events[start:]
                 if event["timestamp"] <= window_end
             ]
 
             if len(matching_events) >= THRESHOLD:
+
+                last_failure = matching_events[-1]["timestamp"]
+
+                # Look for a successful login after the failures.
+                successful_logins = [
+                    event
+                    for event in account_events
+                    if event["status"] == "success"
+                    and event["timestamp"] > last_failure
+                    and event["timestamp"] <= last_failure + window
+                ]
+
+                success_detected = len(successful_logins) > 0
+
                 alerts.append({
                     "source_ip": source_ip,
+                    "username": username,
                     "failed_attempts": len(matching_events),
                     "window_start": window_start.strftime(
                         "%Y-%m-%d %H:%M:%S"
                     ),
-                    "window_end": matching_events[-1]["timestamp"].strftime(
+                    "window_end": last_failure.strftime(
                         "%Y-%m-%d %H:%M:%S"
                     ),
-                    "severity": "MEDIUM",
+                    "success_after_failures": success_detected,
+                    "success_time": (
+                        successful_logins[0]["timestamp"].strftime(
+                            "%Y-%m-%d %H:%M:%S"
+                        )
+                        if success_detected else ""
+                    ),
+                    "severity": (
+                        "HIGH" if success_detected else "MEDIUM"
+                    ),
                     "reason": (
-                        f"At least {THRESHOLD} failed logins "
-                        f"within {WINDOW_MINUTES} minutes"
+                        "Successful login after repeated failures"
+                        if success_detected
+                        else (
+                            f"At least {THRESHOLD} failed logins "
+                            f"within {WINDOW_MINUTES} minutes"
+                        )
                     ),
                 })
-                break  # One alert per IP in this version.
+
+                break
 
     return alerts
 
@@ -115,13 +159,16 @@ def detect_suspicious_ips(events):
 def save_alerts(alerts, file_path):
     """Save the alerts to a CSV report."""
     fieldnames = [
-        "source_ip",
-        "failed_attempts",
-        "window_start",
-        "window_end",
-        "severity",
-        "reason",
-    ]
+    "source_ip",
+    "username",
+    "failed_attempts",
+    "window_start",
+    "window_end",
+    "success_after_failures",
+    "success_time",
+    "severity",
+    "reason",
+   ]
 
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -139,7 +186,7 @@ def main():
         return
 
     try:
-        events, skipped_rows = load_failed_logins(INPUT_FILE)
+        events, skipped_rows = load_authentication_events(INPUT_FILE)
     except (OSError, ValueError) as error:
         print(f"ERROR: Could not read the log file: {error}")
         return
@@ -148,17 +195,19 @@ def main():
     save_alerts(alerts, OUTPUT_FILE)
 
     print("=== Failed Login Detection System ===")
-    print(f"Failed login events analyzed: {len(events)}")
+    print(f"Authentication events analyzed: {len(events)}")
     print(f"Invalid rows skipped: {skipped_rows}")
     print(f"Alerts generated: {len(alerts)}")
 
     for alert in alerts:
         print(
-            f"[{alert['severity']}] "
-            f"IP {alert['source_ip']} | "
-            f"{alert['failed_attempts']} failed attempts | "
-            f"{alert['window_start']} to {alert['window_end']}"
-        )
+          f"[{alert['severity']}] "
+          f"IP {alert['source_ip']} | "
+          f"User: {alert['username']} | "
+          f"{alert['failed_attempts']} failed attempts | "
+          f"Success after failures: "
+          f"{alert['success_after_failures']}"
+       )
 
     print(f"\nReport saved to: {OUTPUT_FILE}")
 
