@@ -7,6 +7,7 @@ from pathlib import Path
 # Detection settings
 THRESHOLD = 5
 WINDOW_MINUTES = 5
+DISTRIBUTED_MIN_UNIQUE_IPS = 3
 
 BASE_DIR = Path(__file__).resolve().parent
 INPUT_FILE = BASE_DIR / "sample_data" / "auth_logs.csv"
@@ -67,7 +68,6 @@ def load_authentication_events(file_path):
             })
 
     return authentication_events, skipped_rows
-
 
 
 def detect_suspicious_ips(events):
@@ -156,19 +156,90 @@ def detect_suspicious_ips(events):
     return alerts
 
 
+def detect_distributed_brute_force(events):
+    """Detect failed login attempts against one username from multiple IPs."""
+
+    events_by_username = defaultdict(list)
+
+    # Group failed login events by username.
+    for event in events:
+        if event["status"] == "failed":
+            events_by_username[event["username"]].append(event)
+
+    alerts = []
+    window = timedelta(minutes=WINDOW_MINUTES)
+
+    for username, user_events in events_by_username.items():
+
+        # Sort events chronologically.
+        user_events.sort(key=lambda event: event["timestamp"])
+
+        # Check each event as a possible start of the time window.
+        for start in range(len(user_events)):
+
+            window_start = user_events[start]["timestamp"]
+            window_end = window_start + window
+
+            matching_events = [
+                event
+                for event in user_events[start:]
+                if event["timestamp"] <= window_end
+            ]
+
+            # Count distinct IP addresses.
+            unique_ips = {
+                event["source_ip"]
+                for event in matching_events
+            }
+
+            if (
+                len(matching_events) >= THRESHOLD
+                and len(unique_ips) >= DISTRIBUTED_MIN_UNIQUE_IPS
+            ):
+
+                last_failure = matching_events[-1]["timestamp"]
+
+                alerts.append({
+                    "username": username,
+                    "failed_attempts": len(matching_events),
+                    "unique_source_ips": len(unique_ips),
+                    "source_ips": ";".join(sorted(unique_ips)),
+                    "window_start": window_start.strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                    "window_end": last_failure.strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                    "severity": "HIGH",
+                    "reason": (
+                        f"{THRESHOLD} or more failed logins from at least "
+                        f"{DISTRIBUTED_MIN_UNIQUE_IPS} different IPs "
+                        f"within {WINDOW_MINUTES} minutes"
+                    ),
+                })
+
+                # Generate only one alert per username for now.
+                break
+
+    return alerts
+
+
 def save_alerts(alerts, file_path):
-    """Save the alerts to a CSV report."""
+    """Save both types of alerts to a CSV report."""
+
     fieldnames = [
-    "source_ip",
-    "username",
-    "failed_attempts",
-    "window_start",
-    "window_end",
-    "success_after_failures",
-    "success_time",
-    "severity",
-    "reason",
-   ]
+        "source_ip",
+        "username",
+        "failed_attempts",
+        "window_start",
+        "window_end",
+        "success_after_failures",
+        "success_time",
+        "unique_source_ips",
+        "source_ips",
+        "severity",
+        "reason",
+    ]
 
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -191,23 +262,45 @@ def main():
         print(f"ERROR: Could not read the log file: {error}")
         return
 
-    alerts = detect_suspicious_ips(events)
+    # Run both detection systems.
+    single_ip_alerts = detect_suspicious_ips(events)
+    distributed_alerts = detect_distributed_brute_force(events)
+
+    # Combine both alert lists.
+    alerts = single_ip_alerts + distributed_alerts
+
     save_alerts(alerts, OUTPUT_FILE)
 
     print("=== Failed Login Detection System ===")
     print(f"Authentication events analyzed: {len(events)}")
     print(f"Invalid rows skipped: {skipped_rows}")
-    print(f"Alerts generated: {len(alerts)}")
+    print(f"Single-IP alerts: {len(single_ip_alerts)}")
+    print(f"Distributed brute-force alerts: {len(distributed_alerts)}")
+    print(f"Total alerts generated: {len(alerts)}")
 
     for alert in alerts:
-        print(
-          f"[{alert['severity']}] "
-          f"IP {alert['source_ip']} | "
-          f"User: {alert['username']} | "
-          f"{alert['failed_attempts']} failed attempts | "
-          f"Success after failures: "
-          f"{alert['success_after_failures']}"
-       )
+
+        if "unique_source_ips" in alert:
+            # Display distributed brute-force alert.
+            print(
+                f"[{alert['severity']}] "
+                f"DISTRIBUTED ATTACK | "
+                f"User: {alert['username']} | "
+                f"{alert['failed_attempts']} failed attempts | "
+                f"IPs involved: {alert['unique_source_ips']} | "
+                f"IP addresses: {alert['source_ips']}"
+            )
+
+        else:
+            # Display single-IP brute-force alert.
+            print(
+                f"[{alert['severity']}] "
+                f"IP {alert['source_ip']} | "
+                f"User: {alert['username']} | "
+                f"{alert['failed_attempts']} failed attempts | "
+                f"Success after failures: "
+                f"{alert['success_after_failures']}"
+            )
 
     print(f"\nReport saved to: {OUTPUT_FILE}")
 
